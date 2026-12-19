@@ -6,7 +6,7 @@ COPY render-frontend.patch /tmp/change.patch
 RUN git init -q && git fetch -q --depth=1 https://github.com/brightmann/ltb.git 9928029f66177e0b9c4a38759af38207e9817af7 && git checkout -q --detach FETCH_HEAD && git apply /tmp/change.patch
 RUN npm ci --no-audit --no-fund
 ENV NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=3000
-RUN npm run build
+RUN npm run build -- --webpack && ./node_modules/.bin/tsc --noEmit --incremental false
 
 FROM node:22-bookworm AS admin
 WORKDIR /build/lta
