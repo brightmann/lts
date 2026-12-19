@@ -52,10 +52,10 @@ index 40a0eb0..f466e58 100755
 \ No newline at end of file
 diff --git a/blog/src/main/java/liuyuyang/net/core/config/RenderBootstrap.java b/blog/src/main/java/liuyuyang/net/core/config/RenderBootstrap.java
 new file mode 100644
-index 0000000..ad624c9
+index 0000000..3731fc7
 --- /dev/null
 +++ b/blog/src/main/java/liuyuyang/net/core/config/RenderBootstrap.java
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,74 @@
 +package liuyuyang.net.core.config;
 +
 +import com.fasterxml.jackson.databind.JsonNode;
@@ -108,9 +108,10 @@ index 0000000..ad624c9
 +        theme.putArray("right_sidebar"); theme.putArray("reco_article"); theme.putArray("social");
 +        db.update("INSERT INTO web_config(name,value) VALUES (?,?)", "theme", theme.toString());
 +        db.update("INSERT INTO web_config(name,value) VALUES (?,?)", "other", "{}");
-+        int category = db.queryForObject("INSERT INTO cate(name,mark,type,url,is_hide,sort_order) VALUES (?,?,?,?,false,0) RETURNING id",
++        db.update("INSERT INTO web_config(name,value) VALUES (?,?)", "file", "{}");
++        int category = db.queryForObject("INSERT INTO cate(name,mark,type,url,is_hide,level,sort_order) VALUES (?,?,?,?,false,0,0) RETURNING id",
 +            Integer.class, "默认分类", "default", "cate", "");
-+        db.update("INSERT INTO cate(name,mark,type,url,is_hide,sort_order) VALUES (?,?,?,?,false,1)", "标签", "tags", "page", "/tags");
++        db.update("INSERT INTO cate(name,mark,type,url,is_hide,level,sort_order) VALUES (?,?,?,?,false,0,1)", "标签", "tags", "page", "/tags");
 +        try (java.io.InputStream input = Files.newInputStream(Paths.get(posts))) {
 +            for (JsonNode post : json.readTree(input)) {
 +                int id = post.path("id").asInt();
