@@ -1,0 +1,126 @@
+# syntax=docker/dockerfile:1
+# The Render branch serves pinned versions of ltb and lta from the same service.
+FROM node:22-bookworm AS front
+WORKDIR /build/ltb
+COPY render-frontend.patch /tmp/change.patch
+RUN git init -q && git fetch -q --depth=1 https://github.com/brightmann/ltb.git 9928029f66177e0b9c4a38759af38207e9817af7 && git checkout -q --detach FETCH_HEAD && git apply /tmp/change.patch
+RUN npm ci --no-audit --no-fund
+ENV NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=3000
+RUN npm run build
+
+FROM node:22-bookworm AS admin
+WORKDIR /build/lta
+COPY render-admin.patch /tmp/change.patch
+RUN git init -q && git fetch -q --depth=1 https://github.com/brightmann/lta.git 7b2533daaf0c5ab44f79eb662360219a93c78ab9 && git checkout -q --detach FETCH_HEAD && git apply /tmp/change.patch
+RUN npm ci --no-audit --no-fund
+ENV VITE_PROJECT_API=/api NODE_OPTIONS=--max-old-space-size=3000
+RUN npm run build -- --base=/admin/
+
+FROM maven:3.9.11-eclipse-temurin-17 AS api
+WORKDIR /build/lts
+COPY . .
+RUN git apply render-postgres.patch && mvn -B -DskipTests package
+
+FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless nginx ca-certificates curl tini && apt-get clean && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=front /build/ltb/.next/standalone /app/blog
+COPY --from=front /build/ltb/src/content/generated/posts.json /app/content/posts.json
+COPY --from=admin /build/lta/dist /app/www/admin
+COPY --from=api /build/lts/blog/target/blog-4.0.jar /app/backend.jar
+COPY <<'NGINX' /app/nginx.template
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 128; }
+http {
+    include /etc/nginx/mime.types;
+    access_log off;
+    client_max_body_size 10m;
+    server {
+        listen __PORT__;
+        root /app/www;
+        location = /healthz { access_log off; return 200 'ok'; }
+        location = /admin { return 308 /admin/; }
+        location ^~ /admin/assets/ {
+            add_header Cache-Control 'public, max-age=31536000, immutable';
+            try_files $uri =404;
+        }
+        location ^~ /admin/ {
+            add_header Cache-Control 'no-cache';
+            try_files $uri $uri/ /admin/index.html;
+        }
+        location = /api/rss { proxy_pass http://127.0.0.1:9001; }
+        location ^~ /api/ {
+            proxy_pass http://127.0.0.1:9003;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            add_header Cache-Control 'no-store' always;
+        }
+        location / {
+            proxy_pass http://127.0.0.1:9001;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+        }
+    }
+}
+NGINX
+COPY <<'START' /app/start.mjs
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+let database;
+try {
+  database = new URL(process.env.DATABASE_URL);
+  if (!['postgresql:', 'postgres:'].includes(database.protocol) || !database.username || !database.password || !/^\/[A-Za-z0-9_-]+$/.test(database.pathname)) throw new Error();
+  if (!database.hostname.endsWith('.neon.tech')) throw new Error();
+} catch {
+  console.error('Set DATABASE_URL to the Postgres connection URL from the dedicated Neon project.');
+  process.exit(1);
+}
+const port = Number(process.env.PORT || '10000');
+if (!Number.isInteger(port) || port < 1024 || port > 65535) process.exit(1);
+writeFileSync('/tmp/ltb-nginx.conf', readFileSync('/app/nginx.template', 'utf8').replace('__PORT__', String(port)));
+const children = [];
+function stop(code) {
+  for (const child of children) child.kill('SIGTERM');
+  setTimeout(() => process.exit(code), 1200).unref();
+}
+function start(command, args, env, cwd) {
+  const child = spawn(command, args, { stdio: 'inherit', env, cwd });
+  children.push(child);
+  child.once('exit', () => stop(1));
+  child.once('error', () => stop(1));
+}
+process.on('SIGTERM', () => stop(0));
+process.on('SIGINT', () => stop(0));
+const { DATABASE_URL, JWT_SECRET_KEY, LTB_ADMIN_PASSWORD, ...common } = process.env;
+start('java', ['-Xms32m', '-Xmx128m', '-XX:MaxMetaspaceSize=105m', '-XX:+UseSerialGC', '-XX:ActiveProcessorCount=2', '-jar', '/app/backend.jar', '--spring.profiles.active=render'], {
+  ...common, JWT_SECRET_KEY, LTB_ADMIN_PASSWORD,
+  POSTGRES_JDBC_URL: `jdbc:postgresql://${database.host}${database.pathname}?sslmode=verify-full&sslfactory=org.postgresql.ssl.DefaultJavaSSLFactory`,
+  POSTGRES_USER: decodeURIComponent(database.username), POSTGRES_PASSWORD: decodeURIComponent(database.password),
+});
+const health = 'http://127.0.0.1:9003/api/user/author';
+async function waitFor(url, accept) {
+  for (let attempt = 0; attempt < 80; attempt++) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(2500) });
+      if (response.ok && await accept(response)) return;
+    } catch {}
+    await delay(1000);
+  }
+  console.error('A local dependency did not become ready.');
+  stop(1);
+  await delay(5000);
+}
+await waitFor(health, async response => Boolean((await response.json()).data?.name));
+start('node', ['--max-old-space-size=110', 'server.js'], {
+  ...common, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', PORT: '9001', HOSTNAME: '127.0.0.1', LTB_RENDER_RUNTIME: '1',
+}, '/app/blog');
+await waitFor('http://127.0.0.1:9001/favicon.ico', async () => true);
+start('nginx', ['-c', '/tmp/ltb-nginx.conf', '-g', 'daemon off;'], common);
+START
+EXPOSE 10000
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "/app/start.mjs"]

@@ -1,0 +1,162 @@
+diff --git a/package-lock.json b/package-lock.json
+index 5ff918d..2465da3 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -44,6 +44,7 @@
+         "rehype-highlight": "^7.0.0",
+         "rehype-katex": "^7.0.1",
+         "rehype-raw": "^7.0.0",
++        "rehype-sanitize": "6.0.0",
+         "rehype-semantic-blockquotes": "^3.0.7",
+         "remark-gfm": "^4.0.0",
+         "remark-mark-highlight": "^0.1.1",
+@@ -8810,6 +8811,21 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/hast-util-sanitize": {
++      "version": "5.0.2",
++      "resolved": "https://registry.npmjs.org/hast-util-sanitize/-/hast-util-sanitize-5.0.2.tgz",
++      "integrity": "sha512-3yTWghByc50aGS7JlGhk61SPenfE/p1oaFeNwkOOyrscaOkMGrcW9+Cy/QAIOBpZxP1yqDIzFMR0+Np0i0+usg==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "@ungap/structured-clone": "^1.0.0",
++        "unist-util-position": "^5.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/hast-util-to-jsx-runtime": {
+       "version": "2.3.6",
+       "resolved": "https://registry.npmmirror.com/hast-util-to-jsx-runtime/-/hast-util-to-jsx-runtime-2.3.6.tgz",
+@@ -13167,6 +13183,20 @@
+         "url": "https://opencollective.com/unified"
+       }
+     },
++    "node_modules/rehype-sanitize": {
++      "version": "6.0.0",
++      "resolved": "https://registry.npmjs.org/rehype-sanitize/-/rehype-sanitize-6.0.0.tgz",
++      "integrity": "sha512-CsnhKNsyI8Tub6L4sm5ZFsme4puGfc6pYylvXo1AeqaGbjOYyzNv3qZPwvs0oMJ39eryyeOdmxwUIo94IpEhqg==",
++      "license": "MIT",
++      "dependencies": {
++        "@types/hast": "^3.0.0",
++        "hast-util-sanitize": "^5.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/unified"
++      }
++    },
+     "node_modules/rehype-semantic-blockquotes": {
+       "version": "3.0.7",
+       "resolved": "https://registry.npmmirror.com/rehype-semantic-blockquotes/-/rehype-semantic-blockquotes-3.0.7.tgz",
+diff --git a/package.json b/package.json
+index 75a801e..640faba 100755
+--- a/package.json
++++ b/package.json
+@@ -59,6 +59,7 @@
+     "rehype-highlight": "^7.0.0",
+     "rehype-katex": "^7.0.1",
+     "rehype-raw": "^7.0.0",
++    "rehype-sanitize": "6.0.0",
+     "rehype-semantic-blockquotes": "^3.0.7",
+     "remark-gfm": "^4.0.0",
+     "remark-mark-highlight": "^0.1.1",
+diff --git a/src/app/article/components/MD/index.tsx b/src/app/article/components/MD/index.tsx
+index 17899e6..e22811b 100755
+--- a/src/app/article/components/MD/index.tsx
++++ b/src/app/article/components/MD/index.tsx
+@@ -15,6 +15,17 @@ import remarkMath from 'remark-math';
+ import { remarkMark } from 'remark-mark-highlight';
+ import rehypeKatex from 'rehype-katex';
+ import rehypeRaw from 'rehype-raw';
++import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
++
++const markdownSchema = {
++  ...defaultSchema,
++  tagNames: [...(defaultSchema.tagNames ?? []), 'iframe'],
++  attributes: {
++    ...defaultSchema.attributes,
++    iframe: [['src', /^https:\/\/(?:www\.)?youtube(?:-nocookie)?\.com\/embed\/[\w-]+(?:\?[^#\s]*)?$/], 'width', 'height', 'title', 'allowFullScreen'],
++  },
++  protocols: { ...defaultSchema.protocols, src: ['https'] },
++} satisfies typeof defaultSchema;
+ import rehypeSemanticBlockquotes from 'rehype-semantic-blockquotes';
+ import rehypeCallouts from 'rehype-callouts';
+ import 'rehype-callouts/theme/obsidian';
+@@ -254,7 +265,7 @@ const MarkdownBody = memo(function MarkdownBody({
+       <ToastContainer autoClose={1000} hideProgressBar />
+ 
+       <div className="content markdown-body">
+-        <ReactMarkdown components={{ ...renderers, ...headingComponents }} remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkMark]} rehypePlugins={[rehypeRaw, rehypeKatex, rehypeCallouts, rehypeSemanticBlockquotes]}>
++        <ReactMarkdown components={{ ...renderers, ...headingComponents }} remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkMark]} rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSchema], rehypeKatex, rehypeCallouts, rehypeSemanticBlockquotes]}>
+           {data}
+         </ReactMarkdown>
+       </div>
+diff --git a/src/app/layout.tsx b/src/app/layout.tsx
+index 8d53ab6..5add990 100755
+--- a/src/app/layout.tsx
++++ b/src/app/layout.tsx
+@@ -16,6 +16,8 @@ import '@/styles/tailwind.css';
+ import '@/styles/global.scss';
+ import '@/styles/index.scss';
+ // 加载本地字体
++export const dynamic = "force-dynamic";
++
+ const LXGWWenKai = localFont({
+   src: '../assets/font/LXGWWenKai-Regular.ttf',
+   display: 'swap',
+diff --git a/src/utils/request.ts b/src/utils/request.ts
+index c1a5f12..33f3fe5 100755
+--- a/src/utils/request.ts
++++ b/src/utils/request.ts
+@@ -1,6 +1,44 @@
+ import { localRequest } from '@/content/local-api';
+ 
+-export const Request = async <T>(method: string, endpoint: string, data?: { params?: object } | object) => {
++const API = '/api';
++const publicPaths = /^(?:\/article(?:\/|$)|\/cate(?:\/|$)|\/tag(?:\/|$)|\/web_config\/name\/(?:web|theme|other)$|\/user\/author$|\/env_config\/public_config$)/;
++
++function fixArticle(article: Record<string, unknown>) {
++  const config = article.config as Record<string, unknown> | null;
++  if (!config) return article;
++  return { ...article, createTime: String(article.createTime),
++    config: { ...config, status: config.status === 3 ? 'hide' : config.status === 2 ? 'no_home' : 'show',
++      isEncrypt: Number(Boolean(config.isEncrypt)), isDel: Number(Boolean(config.isDel)) },
++  };
++}
++
++export const Request = async <T>(method: string, endpoint: string, data?: { params?: object } | object): Promise<ResponseData<T>> => {
+   const params = data && 'params' in data ? data.params : undefined;
+-  return localRequest(method, endpoint, params) as ResponseData<T>;
++  if ((typeof window === 'undefined' && process.env.LTB_RENDER_RUNTIME !== '1') || !publicPaths.test(endpoint)) return localRequest(method, endpoint, params) as ResponseData<T>;
++  const origin = typeof window === 'undefined' ? 'http://127.0.0.1:9003' : window.location.origin;
++  const url = new URL(API + endpoint, origin);
++  if (params) for (const [key, value] of Object.entries(params)) {
++    if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
++  }
++  if (method === 'GET' && /^(?:\/article|\/tag|\/cate)$/.test(endpoint) && !url.searchParams.has('pageSize')) {
++    url.searchParams.set('pageNum', '1');
++    url.searchParams.set('pageSize', '200');
++  }
++  const result = await fetch(url, {
++    method,
++    cache: 'no-store',
++    ...(method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data ?? {}) }),
++  });
++  const envelope = await result.json();
++  const value = envelope.data;
++  if (value && typeof value === 'object' && 'pageNum' in value) {
++    value.page = value.pageNum;
++    value.size = value.pageSize;
++    value.result = Array.isArray(value.result) ? value.result.map((row: Record<string, unknown>) => 'config' in row ? fixArticle(row) : row) : [];
++  } else if (Array.isArray(value)) {
++    envelope.data = value.map(row => row && typeof row === 'object' && 'config' in row ? fixArticle(row) : row);
++  } else if (value && typeof value === 'object' && 'config' in value) {
++    envelope.data = fixArticle(value);
++  }
++  return envelope as ResponseData<T>;
+ };

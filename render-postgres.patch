@@ -1,0 +1,801 @@
+diff --git a/blog/pom.xml b/blog/pom.xml
+index 0a4bc9f..dd345d7 100755
+--- a/blog/pom.xml
++++ b/blog/pom.xml
+@@ -19,6 +19,21 @@
+     </properties>
+ 
+     <dependencies>
++        <dependency>
++            <groupId>org.postgresql</groupId>
++            <artifactId>postgresql</artifactId>
++            <version>42.7.10</version>
++            <scope>runtime</scope>
++        </dependency>
++        <dependency>
++            <groupId>org.springframework.security</groupId>
++            <artifactId>spring-security-crypto</artifactId>
++        </dependency>
++        <dependency>
++            <groupId>javax.xml.bind</groupId>
++            <artifactId>jaxb-api</artifactId>
++        </dependency>
++
+         <!-- 用于生成 \ 解析jwt -->
+         <dependency>
+             <groupId>io.jsonwebtoken</groupId>
+diff --git a/blog/src/main/java/liuyuyang/net/core/config/CorsConfig.java b/blog/src/main/java/liuyuyang/net/core/config/CorsConfig.java
+index eef9a0c..265ccad 100755
+--- a/blog/src/main/java/liuyuyang/net/core/config/CorsConfig.java
++++ b/blog/src/main/java/liuyuyang/net/core/config/CorsConfig.java
+@@ -5,6 +5,7 @@ import org.springframework.web.servlet.config.annotation.CorsRegistry;
+ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+ 
+ @Configuration
++@org.springframework.context.annotation.Profile("!render")
+ public class CorsConfig implements WebMvcConfigurer {
+     @Override
+     public void addCorsMappings(CorsRegistry registry) {
+diff --git a/blog/src/main/java/liuyuyang/net/core/config/MybatisPlusConfig.java b/blog/src/main/java/liuyuyang/net/core/config/MybatisPlusConfig.java
+index 40a0eb0..f466e58 100755
+--- a/blog/src/main/java/liuyuyang/net/core/config/MybatisPlusConfig.java
++++ b/blog/src/main/java/liuyuyang/net/core/config/MybatisPlusConfig.java
+@@ -14,7 +14,7 @@ public class MybatisPlusConfig {
+     public MybatisPlusInterceptor addPaginationInnerInterceptor() {
+         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
+         // 向Mybatis过滤器链中添加分页拦截器
+-        interceptor.addInnerInterceptor(new PaginationInnerInterceptor(DbType.MYSQL));
++        interceptor.addInnerInterceptor(new PaginationInnerInterceptor(DbType.POSTGRE_SQL));
+         return interceptor;
+     }
+ }
+\ No newline at end of file
+diff --git a/blog/src/main/java/liuyuyang/net/core/config/RenderBootstrap.java b/blog/src/main/java/liuyuyang/net/core/config/RenderBootstrap.java
+new file mode 100644
+index 0000000..ad624c9
+--- /dev/null
++++ b/blog/src/main/java/liuyuyang/net/core/config/RenderBootstrap.java
+@@ -0,0 +1,73 @@
++package liuyuyang.net.core.config;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import java.nio.file.Files;
++import java.nio.file.Paths;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.boot.ApplicationArguments;
++import org.springframework.boot.ApplicationRunner;
++import org.springframework.context.annotation.Profile;
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
++import org.springframework.stereotype.Component;
++import org.springframework.transaction.annotation.Transactional;
++
++@Component
++@Profile("render")
++public class RenderBootstrap implements ApplicationRunner {
++    private final JdbcTemplate db;
++    private final ObjectMapper json;
++
++    @Value("${RENDER_EXTERNAL_URL:http://localhost:8080}") private String site;
++    @Value("${LTB_POSTS_PATH:/app/content/posts.json}") private String posts;
++    @Value("${LTB_ADMIN_PASSWORD:}") private String adminPassword;
++    @Value("${jwt.secret-key}") private String jwtSecret;
++
++    public RenderBootstrap(JdbcTemplate db, ObjectMapper json) {
++        this.db = db;
++        this.json = json;
++    }
++
++    @Override
++    @Transactional(rollbackFor = Exception.class)
++    public void run(ApplicationArguments args) throws Exception {
++        if (jwtSecret.length() < 32) throw new IllegalStateException("A unique JWT secret is required");
++        if (db.update("INSERT INTO render_bootstrap(id) VALUES (1) ON CONFLICT DO NOTHING") == 0) return;
++        if (adminPassword.length() < 16 || adminPassword.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
++            throw new IllegalStateException("Set a new administrator password of at least 16 characters before deploying");
++        }
++        db.update("INSERT INTO app_user(username,password,name,create_time) VALUES (?,?,?,?)",
++            "brightmann", new BCryptPasswordEncoder(12).encode(adminPassword), "ltb", Long.toString(System.currentTimeMillis()));
++        db.update("INSERT INTO env_config(name,value,notes) VALUES (?,?,?)", "is_system_init", "{\"value\":true}", "Render bootstrap");
++        db.update("INSERT INTO web_config(name,value) VALUES (?,?)", "web", json.createObjectNode()
++            .put("url",site).put("title","ltb").put("subhead","博客").put("description","基于 ThriveX 的博客")
++            .put("keyword","博客,ThriveX").put("favicon","/favicon.ico").put("footer","").put("icp","").put("create_time",0).toString());
++        com.fasterxml.jackson.databind.node.ObjectNode theme = json.createObjectNode();
++        theme.put("is_article_layout","classics").put("light_logo","/favicon.ico").put("dark_logo","/favicon.ico")
++            .put("swiper_image","/images/bg/xueshan1.png").put("covers","[\"/images/bg/xueshan1.png\"]").put("record_name","闪念");
++        theme.putArray("swiper_text").add("ltb");
++        theme.putArray("right_sidebar"); theme.putArray("reco_article"); theme.putArray("social");
++        db.update("INSERT INTO web_config(name,value) VALUES (?,?)", "theme", theme.toString());
++        db.update("INSERT INTO web_config(name,value) VALUES (?,?)", "other", "{}");
++        int category = db.queryForObject("INSERT INTO cate(name,mark,type,url,is_hide,sort_order) VALUES (?,?,?,?,false,0) RETURNING id",
++            Integer.class, "默认分类", "default", "cate", "");
++        db.update("INSERT INTO cate(name,mark,type,url,is_hide,sort_order) VALUES (?,?,?,?,false,1)", "标签", "tags", "page", "/tags");
++        try (java.io.InputStream input = Files.newInputStream(Paths.get(posts))) {
++            for (JsonNode post : json.readTree(input)) {
++                int id = post.path("id").asInt();
++                db.update("INSERT INTO article(id,title,description,content,cover,create_time) VALUES (?,?,?,?,?,?)",
++                    id, post.path("title").asText(), post.path("description").asText(), post.path("content").asText(),
++                    post.path("cover").asText(), post.path("createTime").asLong());
++                db.update("INSERT INTO article_config(article_id) VALUES (?)", id);
++                db.update("INSERT INTO article_cate(article_id,cate_id) VALUES (?,?)", id, category);
++                for (JsonNode tag : post.path("tags")) {
++                    java.util.List<Integer> ids = db.queryForList("SELECT id FROM tag WHERE name = ?", Integer.class, tag.asText());
++                    int tagId = ids.isEmpty() ? db.queryForObject("INSERT INTO tag(name) VALUES (?) RETURNING id", Integer.class, tag.asText()) : ids.get(0);
++                    db.update("INSERT INTO article_tag(article_id,tag_id) VALUES (?,?)", id, tagId);
++                }
++            }
++        }
++        db.queryForObject("SELECT setval(pg_get_serial_sequence('article','id'), COALESCE((SELECT max(id) FROM article),1))", Long.class);
++    }
++}
+diff --git a/blog/src/main/java/liuyuyang/net/core/interceptor/JwtTokenAdminInterceptor.java b/blog/src/main/java/liuyuyang/net/core/interceptor/JwtTokenAdminInterceptor.java
+index 3360adb..04993d0 100755
+--- a/blog/src/main/java/liuyuyang/net/core/interceptor/JwtTokenAdminInterceptor.java
++++ b/blog/src/main/java/liuyuyang/net/core/interceptor/JwtTokenAdminInterceptor.java
+@@ -18,7 +18,6 @@ import javax.annotation.Resource;
+ import javax.servlet.http.HttpServletRequest;
+ import javax.servlet.http.HttpServletResponse;
+ import java.lang.reflect.Method;
+-import java.util.List;
+ 
+ /**
+  * jwt令牌校验的拦截器
+@@ -59,41 +58,25 @@ public class JwtTokenAdminInterceptor implements HandlerInterceptor {
+         HandlerMethod handlerMethod = (HandlerMethod) handler;
+         Method method = handlerMethod.getMethod();
+ 
+-        // 检查方法上是否有@NoTokenRequired注解，如果有就直接放行
+-        if (method.isAnnotationPresent(NoTokenRequired.class)) {
+-            return true;
++        boolean publicEndpoint = method.isAnnotationPresent(NoTokenRequired.class);
++        if (token == null || token.trim().isEmpty()) {
++            if (publicEndpoint) return true;
++            response.setStatus(401);
++            throw new CustomException(401, "请先登录");
+         }
+-
+-        // 校验令牌
+         try {
+-            log.info("jwt校验：{}", token);
+-            if (token == null || token.trim().isEmpty()) {
+-                throw new CustomException(401, "请先登录");
+-            }
+-
+-            // 处理Authorization的Bearer
+             if (token.startsWith("Bearer ")) token = token.substring(7);
+-            if (token.trim().isEmpty()) {
+-                throw new CustomException(401, "无效或过期的 Token");
+-            }
+-
+-            LambdaQueryWrapper<UserToken> userTokenLambdaQueryWrapper = new LambdaQueryWrapper<>();
+-            userTokenLambdaQueryWrapper.eq(UserToken::getToken, token);
+-            List<UserToken> userTokens = userTokenMapper.selectList(userTokenLambdaQueryWrapper);
+-
+-            // 如果跟之前的token相匹配则进一步判断token是否有效
+-            if (userTokens != null && !userTokens.isEmpty()) {
+-                JwtUtils.parseJWT(token);
+-                return true;
+-            } else {
+-                throw new CustomException(401, "该账号已在另一台设备登录");
+-            }
+-        } catch (Exception ex) {
+-            System.out.println("校验失败：" + ex);
+-            // 校验失败，响应401状态码
++            if (token.trim().isEmpty()) throw new IllegalArgumentException("Empty token");
++            JwtUtils.parseJWT(token);
++            LambdaQueryWrapper<UserToken> query = new LambdaQueryWrapper<>();
++            query.eq(UserToken::getToken, token);
++            if (userTokenMapper.selectCount(query) == 0) throw new IllegalArgumentException("Inactive token");
++            request.setAttribute("thrivex.authenticatedAdmin", true);
++            return true;
++        } catch (Exception ignored) {
++            if (publicEndpoint) return true;
+             response.setStatus(401);
+-            String message = ex.getMessage() != null ? ex.getMessage() : "无效或过期的token";
+-            throw new CustomException(401, message);
++            throw new CustomException(401, "无效或过期的 Token");
+         }
+     }
+ }
+\ No newline at end of file
+diff --git a/blog/src/main/java/liuyuyang/net/core/utils/CommonUtils.java b/blog/src/main/java/liuyuyang/net/core/utils/CommonUtils.java
+index 3990b82..068bbc9 100755
+--- a/blog/src/main/java/liuyuyang/net/core/utils/CommonUtils.java
++++ b/blog/src/main/java/liuyuyang/net/core/utils/CommonUtils.java
+@@ -3,7 +3,6 @@ package liuyuyang.net.core.utils;
+ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+-import io.jsonwebtoken.Claims;
+ import liuyuyang.net.model.UserToken;
+ import liuyuyang.net.dto.FilterDTO;
+ import liuyuyang.net.dto.PageDTO;
+@@ -46,23 +45,8 @@ public class CommonUtils {
+      * 判断是否是管理员
+      */
+     public static boolean isAdmin() {
+-        String token = getHeader("Authorization");
+-        return parseAdminToken(token);
+-    }
+-
+-    // 统一管理员鉴权逻辑（仅供 isAdmin 调用）
+-    private static boolean parseAdminToken(String token) {
+-        if (token == null || token.isEmpty()) {
+-            return false;
+-        }
+-
+-        try {
+-            if (token.startsWith("Bearer ")) token = token.substring(7);
+-            Claims claims = JwtUtils.parseJWT(token);
+-            return claims != null;
+-        } catch (Exception e) {
+-            return false;
+-        }
++        HttpServletRequest request = getRequest();
++        return request != null && Boolean.TRUE.equals(request.getAttribute("thrivex.authenticatedAdmin"));
+     }
+ 
+     /**
+diff --git a/blog/src/main/java/liuyuyang/net/core/utils/EmailUtils.java b/blog/src/main/java/liuyuyang/net/core/utils/EmailUtils.java
+index b413b00..4289c1d 100755
+--- a/blog/src/main/java/liuyuyang/net/core/utils/EmailUtils.java
++++ b/blog/src/main/java/liuyuyang/net/core/utils/EmailUtils.java
+@@ -15,6 +15,7 @@ import java.util.Map;
+ @Component
+ public class EmailUtils {
+     @Resource
++    @org.springframework.context.annotation.Lazy
+     private JavaMailSender mailSender;
+     @Resource
+     private EnvConfigService envConfigService;
+diff --git a/blog/src/main/java/liuyuyang/net/web/mapper/CommentMapper.java b/blog/src/main/java/liuyuyang/net/web/mapper/CommentMapper.java
+index 2ab4cb9..8900770 100755
+--- a/blog/src/main/java/liuyuyang/net/web/mapper/CommentMapper.java
++++ b/blog/src/main/java/liuyuyang/net/web/mapper/CommentMapper.java
+@@ -10,6 +10,6 @@ import java.util.List;
+ @Mapper
+ public interface CommentMapper extends BaseMapper<Comment> {
+     // 通过文章ID查询对应的所有评论
+-    @Select("select c.* from comment c, article a where c.article_id = a.id && c.article_id = #{aid}")
++    @Select("select c.* from comment c, article a where c.article_id = a.id AND c.article_id = #{aid}")
+     public List<Comment> getCommentList(Integer aid);
+ }
+diff --git a/blog/src/main/java/liuyuyang/net/web/mapper/TagMapper.java b/blog/src/main/java/liuyuyang/net/web/mapper/TagMapper.java
+index de78745..f801244 100755
+--- a/blog/src/main/java/liuyuyang/net/web/mapper/TagMapper.java
++++ b/blog/src/main/java/liuyuyang/net/web/mapper/TagMapper.java
+@@ -9,7 +9,7 @@ import java.util.List;
+ 
+ @Mapper
+ public interface TagMapper extends BaseMapper<Tag> {
+-    @Select("SELECT t.id, t.name, COALESCE(c.cnt, 0) AS `count` FROM tag t "
++    @Select("SELECT t.id, t.name, COALESCE(c.cnt, 0) AS count FROM tag t "
+             + "LEFT JOIN ("
+             + "SELECT at.tag_id AS tag_id, COUNT(DISTINCT a.id) AS cnt "
+             + "FROM article_tag at "
+@@ -18,6 +18,6 @@ public interface TagMapper extends BaseMapper<Tag> {
+             + "AND ac.is_draft = 0 AND ac.is_del = 0 AND COALESCE(ac.status, 1) <> 3 "
+             + "GROUP BY at.tag_id"
+             + ") c ON c.tag_id = t.id "
+-            + "ORDER BY `count` DESC")
++            + "ORDER BY count DESC")
+     List<Tag> staticArticleCount();
+ }
+diff --git a/blog/src/main/java/liuyuyang/net/web/service/impl/ArticleServiceImpl.java b/blog/src/main/java/liuyuyang/net/web/service/impl/ArticleServiceImpl.java
+index 8e86848..5178cd6 100755
+--- a/blog/src/main/java/liuyuyang/net/web/service/impl/ArticleServiceImpl.java
++++ b/blog/src/main/java/liuyuyang/net/web/service/impl/ArticleServiceImpl.java
+@@ -241,7 +241,7 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+ 
+         // 普通用户对特定的文章无权查看
+         if (!isAdmin) {
+-            if (Boolean.TRUE.equals(data.getConfig().getIsDel())) {
++            if ((Boolean.TRUE.equals(config.getIsDel()) || Boolean.TRUE.equals(config.getIsDraft()))) {
+                 throw new CustomException(404, "该文章已被删除");
+             }
+ 
+@@ -281,6 +281,7 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+             // 检查文章配置
+             LambdaQueryWrapper<ArticleConfig> prevConfigWrapper = new LambdaQueryWrapper<>();
+             prevConfigWrapper.eq(ArticleConfig::getArticleId, prevArticle.getId()).eq(ArticleConfig::getIsDel, false);
++            if (!isAdmin) prevConfigWrapper.eq(ArticleConfig::getIsDraft, false).ne(ArticleConfig::getStatus, ArticleStatusEnum.HIDE);
+             ArticleConfig prevConfig = articleConfigMapper.selectOne(prevConfigWrapper);
+ 
+             if (prevConfig != null) {
+@@ -300,6 +301,7 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+             // 检查文章配置
+             LambdaQueryWrapper<ArticleConfig> nextConfigWrapper = new LambdaQueryWrapper<>();
+             nextConfigWrapper.eq(ArticleConfig::getArticleId, nextArticle.getId()).eq(ArticleConfig::getIsDel, false);
++            if (!isAdmin) nextConfigWrapper.eq(ArticleConfig::getIsDraft, false).ne(ArticleConfig::getStatus, ArticleStatusEnum.HIDE);
+             ArticleConfig nextConfig = articleConfigMapper.selectOne(nextConfigWrapper);
+ 
+             if (nextConfig != null) {
+@@ -310,6 +312,7 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+             }
+         }
+ 
++        if (!isAdmin) config.setPassword(null);
+         return data;
+     }
+ 
+@@ -479,7 +482,8 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+         if (isAdmin)
+             return true;
+         // 非管理员不能看到隐藏文章
+-        return !Objects.equals(config.getStatus(), ArticleStatusEnum.HIDE);
++        return !Boolean.TRUE.equals(config.getIsDraft()) && !Boolean.TRUE.equals(config.getIsDel())
++                && !Objects.equals(config.getStatus(), ArticleStatusEnum.HIDE);
+     }
+ 
+     /**
+@@ -502,6 +506,7 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+             article.setDescription("该文章是加密的");
+             article.setContent("该文章是加密的");
+         }
++        if (config != null && !CommonUtils.isAdmin()) config.setPassword(null);
+         return article;
+     }
+ 
+@@ -537,15 +542,20 @@ public class ArticleServiceImpl extends ServiceImpl<ArticleMapper, Article> impl
+         // 与原逻辑保持一致，大量数据时仅做绑定，不走 get 的密码/上下篇逻辑
+         return randomArticleIds.stream()
+                 .map(this::bindingArticleData)
++                .filter(article -> shouldShowInList(article, false))
++                .map(this::maskIfEncrypted)
+                 .collect(Collectors.toList());
+     }
+ 
+     @Override
+     public List<ArticleVO> getHotArticleList(Integer count) {
+         LambdaQueryWrapper<Article> queryWrapper = new LambdaQueryWrapper<>();
+-        queryWrapper.orderByDesc(Article::getView).last("LIMIT " + count);
++        queryWrapper.orderByDesc(Article::getView);
+         return articleMapper.selectList(queryWrapper).stream()
+                 .map(a -> bindingArticleData(a.getId()))
++                .filter(article -> shouldShowInList(article, false))
++                .map(this::maskIfEncrypted)
++                .limit(Math.max(0, Math.min(count, 100)))
+                 .collect(Collectors.toList());
+     }
+ 
+diff --git a/blog/src/main/java/liuyuyang/net/web/service/impl/RssServiceImpl.java b/blog/src/main/java/liuyuyang/net/web/service/impl/RssServiceImpl.java
+index 46dd29a..908cb63 100755
+--- a/blog/src/main/java/liuyuyang/net/web/service/impl/RssServiceImpl.java
++++ b/blog/src/main/java/liuyuyang/net/web/service/impl/RssServiceImpl.java
+@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
+ 
+ @Service
+ @Transactional
++@org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization
+ public class RssServiceImpl implements RssService {
+     @Resource
+     private LinkMapper linkMapper;
+diff --git a/blog/src/main/java/liuyuyang/net/web/service/impl/UserServiceImpl.java b/blog/src/main/java/liuyuyang/net/web/service/impl/UserServiceImpl.java
+index 2f2c170..74c8326 100755
+--- a/blog/src/main/java/liuyuyang/net/web/service/impl/UserServiceImpl.java
++++ b/blog/src/main/java/liuyuyang/net/web/service/impl/UserServiceImpl.java
+@@ -17,7 +17,7 @@ import org.springframework.beans.BeanUtils;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+-import org.springframework.util.DigestUtils;
++import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+ import org.springframework.web.context.request.RequestContextHolder;
+ import org.springframework.web.context.request.ServletRequestAttributes;
+ 
+@@ -30,6 +30,7 @@ import java.util.Map;
+ @Service
+ @Transactional
+ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements UserService {
++    private static final BCryptPasswordEncoder PASSWORDS = new BCryptPasswordEncoder(12);
+     @Resource
+     private CommonUtils commonUtils;
+     @Resource
+@@ -75,10 +76,9 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
+     public Map<String, Object> login(UserLoginDTO userDTO) {
+         LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+         queryWrapper.eq(User::getUsername, userDTO.getUsername());
+-        queryWrapper.eq(User::getPassword, DigestUtils.md5DigestAsHex(userDTO.getPassword().getBytes()));
+ 
+         User user = userMapper.selectOne(queryWrapper);
+-        if (user == null)
++        if (user == null || !PASSWORDS.matches(userDTO.getPassword(), user.getPassword()))
+             throw new CustomException("用户名或密码错误");
+ 
+         Map<String, Object> result = new HashMap<>();
+@@ -107,16 +107,15 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
+ 
+         LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+         queryWrapper.eq(User::getUsername, data.getOldUsername());
+-        queryWrapper.eq(User::getPassword, DigestUtils.md5DigestAsHex(data.getOldPassword().getBytes()));
+ 
+         User user = userMapper.selectOne(queryWrapper);
+ 
+-        if (user == null) {
++        if (user == null || !PASSWORDS.matches(data.getOldPassword(), user.getPassword())) {
+             throw new CustomException("用户名或旧密码错误");
+         }
+ 
+         user.setUsername(data.getNewUsername());
+-        user.setPassword(DigestUtils.md5DigestAsHex(data.getNewPassword().getBytes()));
++        user.setPassword(PASSWORDS.encode(data.getNewPassword()));
+         userMapper.updateById(user);
+     }
+ 
+diff --git a/blog/src/main/resources/application-render.yml b/blog/src/main/resources/application-render.yml
+new file mode 100644
+index 0000000..37faa0a
+--- /dev/null
++++ b/blog/src/main/resources/application-render.yml
+@@ -0,0 +1,40 @@
++server:
++  address: 127.0.0.1
++  port: 9003
++  tomcat:
++    threads:
++      max: 16
++      min-spare: 2
++  forward-headers-strategy: native
++spring:
++  datasource:
++    driver-class-name: org.postgresql.Driver
++    url: ${POSTGRES_JDBC_URL}
++    username: ${POSTGRES_USER}
++    password: ${POSTGRES_PASSWORD}
++    hikari:
++      maximum-pool-size: 4
++      minimum-idle: 0
++  sql:
++    init:
++      mode: always
++      schema-locations: classpath:render-schema.sql
++  cache:
++    type: caffeine
++  servlet:
++    multipart:
++      max-file-size: 10MB
++      max-request-size: 10MB
++knife4j:
++  enable: false
++springfox:
++  documentation:
++    enabled: false
++jwt:
++  secret-key: ${JWT_SECRET_KEY}
++file:
++  dir: /tmp/ltb-uploads/
++logging:
++  level:
++    org.springframework.mail: WARN
++    org.springframework.boot.autoconfigure.mail: WARN
+diff --git a/blog/src/main/resources/render-schema.sql b/blog/src/main/resources/render-schema.sql
+new file mode 100644
+index 0000000..eef1ab3
+--- /dev/null
++++ b/blog/src/main/resources/render-schema.sql
+@@ -0,0 +1,233 @@
++CREATE TABLE IF NOT EXISTS article (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    title varchar(255) NOT NULL,
++    description varchar(200) DEFAULT NULL,
++    content text NOT NULL,
++    cover varchar(300) DEFAULT NULL,
++    view int DEFAULT '0',
++    comment int DEFAULT '0',
++    like_count int NOT NULL DEFAULT '0',
++    share_count int NOT NULL DEFAULT '0',
++    create_time bigint DEFAULT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS article_cate (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    article_id int NOT NULL,
++    cate_id int NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS article_config (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    status smallint DEFAULT '1',
++    password varchar(100) DEFAULT '',
++    is_encrypt boolean DEFAULT false,
++    is_draft boolean DEFAULT false,
++    is_del boolean DEFAULT false,
++    article_id int NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS article_tag (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    article_id int NOT NULL,
++    tag_id int NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS assistant (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(255) NOT NULL,
++    key_value varchar(500) NOT NULL,
++    url varchar(500) NOT NULL,
++    model varchar(255) NOT NULL,
++    is_default smallint NOT NULL DEFAULT '0',
++    PRIMARY KEY (id),
++    UNIQUE (name)
++);
++
++CREATE TABLE IF NOT EXISTS cate (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(255) NOT NULL,
++    url varchar(255) DEFAULT '/',
++    mark varchar(100) NOT NULL,
++    level int DEFAULT NULL,
++    type varchar(10) DEFAULT 'cate',
++    is_hide boolean NOT NULL DEFAULT false,
++    sort_order int NOT NULL DEFAULT '0',
++    PRIMARY KEY (id),
++    UNIQUE (name),
++    UNIQUE (mark)
++);
++
++CREATE TABLE IF NOT EXISTS comment (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(50) NOT NULL,
++    avatar varchar(255) DEFAULT NULL,
++    content text NOT NULL,
++    email varchar(100) DEFAULT NULL,
++    url varchar(500) DEFAULT NULL,
++    article_id int NOT NULL,
++    comment_id int DEFAULT '0',
++    status int DEFAULT '0',
++    create_time varchar(255) NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS env_config (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(255) NOT NULL,
++    value text NOT NULL,
++    notes varchar(255) DEFAULT NULL,
++    PRIMARY KEY (id),
++    UNIQUE (name)
++);
++
++CREATE TABLE IF NOT EXISTS footprint (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    title varchar(255) NOT NULL,
++    content varchar(1500) DEFAULT NULL,
++    address varchar(255) NOT NULL,
++    position varchar(255) NOT NULL,
++    images text DEFAULT NULL,
++    create_time bigint NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS link (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    title varchar(100) NOT NULL,
++    description varchar(255) NOT NULL,
++    email varchar(100) DEFAULT NULL,
++    image varchar(255) NOT NULL,
++    url varchar(500) DEFAULT NULL,
++    rss varchar(500) DEFAULT NULL,
++    sort_order int NOT NULL DEFAULT '0',
++    type_id int NOT NULL,
++    status int NOT NULL DEFAULT '0',
++    create_time bigint NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS link_type (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(100) NOT NULL,
++    is_admin int NOT NULL DEFAULT '0',
++    sort_order int NOT NULL DEFAULT '0',
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS milestone (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    title varchar(100) NOT NULL,
++    description varchar(2000) DEFAULT NULL,
++    image varchar(500) DEFAULT NULL,
++    tags text DEFAULT NULL,
++    event_date bigint NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS page_config (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(255) NOT NULL,
++    value text NOT NULL,
++    notes varchar(255) DEFAULT NULL,
++    PRIMARY KEY (id),
++    UNIQUE (name)
++);
++
++CREATE TABLE IF NOT EXISTS record (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    content text NOT NULL,
++    images text DEFAULT NULL,
++    like_count int NOT NULL DEFAULT '0',
++    mood varchar(16) DEFAULT NULL,
++    location varchar(255) DEFAULT NULL,
++    create_time bigint NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS record_comment (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(50) NOT NULL,
++    avatar varchar(255) DEFAULT NULL,
++    content text NOT NULL,
++    email varchar(100) DEFAULT NULL,
++    url varchar(500) DEFAULT NULL,
++    record_id int NOT NULL,
++    comment_id int DEFAULT '0',
++    status int DEFAULT '0',
++    create_time bigint NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS swiper (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    title varchar(100) NOT NULL,
++    description varchar(255) DEFAULT NULL,
++    image varchar(255) NOT NULL,
++    url varchar(500) DEFAULT NULL,
++    sort_order int NOT NULL DEFAULT '0',
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS tag (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(100) NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS app_user (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    username varchar(50) NOT NULL,
++    password varchar(100) NOT NULL,
++    name varchar(50) NOT NULL,
++    email varchar(100) DEFAULT NULL,
++    avatar varchar(255) DEFAULT NULL,
++    info varchar(255) DEFAULT NULL,
++    create_time varchar(255) NOT NULL,
++    PRIMARY KEY (id),
++    UNIQUE (username)
++);
++
++CREATE TABLE IF NOT EXISTS user_token (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    uid int NOT NULL,
++    token text NOT NULL,
++    PRIMARY KEY (id),
++    UNIQUE (uid)
++);
++
++CREATE TABLE IF NOT EXISTS wall (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(100) DEFAULT '神秘人',
++    content varchar(255) NOT NULL,
++    color varchar(100) DEFAULT '#ffe3944d',
++    email varchar(100) DEFAULT NULL,
++    cate_id int NOT NULL,
++    status int DEFAULT '0',
++    is_choice int NOT NULL DEFAULT '0',
++    create_time bigint NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS wall_cate (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(100) NOT NULL,
++    mark varchar(100) NOT NULL,
++    sort_order int NOT NULL,
++    PRIMARY KEY (id)
++);
++
++CREATE TABLE IF NOT EXISTS web_config (
++    id integer GENERATED BY DEFAULT AS IDENTITY,
++    name varchar(255) NOT NULL,
++    value text NOT NULL,
++    notes varchar(255) DEFAULT NULL,
++    PRIMARY KEY (id),
++    UNIQUE (name)
++);
++
++CREATE TABLE IF NOT EXISTS render_bootstrap (id int PRIMARY KEY);
+diff --git a/model/src/main/java/liuyuyang/net/model/Assistant.java b/model/src/main/java/liuyuyang/net/model/Assistant.java
+index 15c8474..5cb5900 100644
+--- a/model/src/main/java/liuyuyang/net/model/Assistant.java
++++ b/model/src/main/java/liuyuyang/net/model/Assistant.java
+@@ -19,7 +19,7 @@ public class Assistant {
+     @ApiModelProperty(value = "ID")
+     @NotNull(message = "ID不能为空", groups = ValidationGroups.Update.class)
+     private Integer id;
+-    @TableField("`key`")
++    @TableField("key_value")
+     @ApiModelProperty(value = "API 密钥", example = "xxxxxxxxxxxxxxxxxxxxxxxxxx")
+     @Size(max = 200, message = "API密钥不能超过200个字符", groups = {ValidationGroups.Create.class, ValidationGroups.Update.class})
+     private String key;
+diff --git a/model/src/main/java/liuyuyang/net/model/Cate.java b/model/src/main/java/liuyuyang/net/model/Cate.java
+index 6aa78dc..68f8557 100755
+--- a/model/src/main/java/liuyuyang/net/model/Cate.java
++++ b/model/src/main/java/liuyuyang/net/model/Cate.java
+@@ -39,7 +39,7 @@ public class Cate {
+     @ApiModelProperty(value = "分类类型：cate 分类，page 页面，nav 导航", example = "cate", required = true)
+     @NotNull(message = "分类类型不能为空", groups = {ValidationGroups.Create.class, ValidationGroups.Update.class})
+     private CateTypeEnum type;
+-    @TableField("`order`")
++    @TableField("sort_order")
+     @ApiModelProperty(value = "分类顺序", example = "1")
+     @Min(value = 0, message = "分类顺序不能小于0", groups = {ValidationGroups.Create.class, ValidationGroups.Update.class})
+     private Integer order;
+diff --git a/model/src/main/java/liuyuyang/net/model/Link.java b/model/src/main/java/liuyuyang/net/model/Link.java
+index cd844e3..18c2f31 100755
+--- a/model/src/main/java/liuyuyang/net/model/Link.java
++++ b/model/src/main/java/liuyuyang/net/model/Link.java
+@@ -45,7 +45,7 @@ public class Link extends BaseModel {
+     private String rss;
+     @ApiModelProperty(value = "审核状态：0 待审核，1 审核通过", example = "1")
+     private LinkStatusEnum status;
+-    @TableField("`order`")
++    @TableField("sort_order")
+     @ApiModelProperty(value = "网站顺序", example = "1")
+     private Integer order;
+ }
+diff --git a/model/src/main/java/liuyuyang/net/model/LinkType.java b/model/src/main/java/liuyuyang/net/model/LinkType.java
+index 125e652..241555c 100755
+--- a/model/src/main/java/liuyuyang/net/model/LinkType.java
++++ b/model/src/main/java/liuyuyang/net/model/LinkType.java
+@@ -17,7 +17,7 @@ public class LinkType {
+     private String name;
+     @ApiModelProperty(value = "用户是否可选，0表示不可选 1表示可选", example = "0")
+     private Integer isAdmin;
+-    @TableField("`order`")
++    @TableField("sort_order")
+     @ApiModelProperty(value = "网站类型顺序", example = "1")
+     private Integer order;
+ }
+diff --git a/model/src/main/java/liuyuyang/net/model/Swiper.java b/model/src/main/java/liuyuyang/net/model/Swiper.java
+index e6bf944..3a18d6c 100755
+--- a/model/src/main/java/liuyuyang/net/model/Swiper.java
++++ b/model/src/main/java/liuyuyang/net/model/Swiper.java
+@@ -34,7 +34,7 @@ public class Swiper {
+     @ApiModelProperty(value = "轮播图链接", example = "/")
+     @Size(max = 500, message = "轮播图链接不能超过500个字符", groups = {ValidationGroups.Create.class, ValidationGroups.Update.class})
+     private String url;
+-    @TableField("`order`")
++    @TableField("sort_order")
+     @ApiModelProperty(value = "排序，越小越靠前", example = "1")
+     @Min(value = 0, message = "排序不能小于0", groups = {ValidationGroups.Create.class, ValidationGroups.Update.class})
+     private Integer order;
+diff --git a/model/src/main/java/liuyuyang/net/model/User.java b/model/src/main/java/liuyuyang/net/model/User.java
+index 8e8e07e..ef8db8c 100755
+--- a/model/src/main/java/liuyuyang/net/model/User.java
++++ b/model/src/main/java/liuyuyang/net/model/User.java
+@@ -5,7 +5,7 @@ import io.swagger.annotations.ApiModelProperty;
+ import lombok.Data;
+ 
+ @Data
+-@TableName("user")
++@TableName("app_user")
+ public class User extends BaseModel {
+     @ApiModelProperty(value = "用户账号", example = "liuyuyang", required = true)
+     private String username;
+diff --git a/model/src/main/java/liuyuyang/net/model/WallCate.java b/model/src/main/java/liuyuyang/net/model/WallCate.java
+index e307269..a7eb789 100755
+--- a/model/src/main/java/liuyuyang/net/model/WallCate.java
++++ b/model/src/main/java/liuyuyang/net/model/WallCate.java
+@@ -20,7 +20,7 @@ public class WallCate {
+     @ApiModelProperty(value = "分类标识", example = "all", required = true)
+     private String mark;
+ 
+-    @TableField("`order`")
++    @TableField("sort_order")
+     @ApiModelProperty(value = "分类顺序", example = "1")
+     private Integer order;
+ }
